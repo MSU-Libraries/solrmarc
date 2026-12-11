@@ -22,6 +22,7 @@ public class RecordAndDoc
     SolrMarcIndexerException smie;
     IndexerSpecException ise;
     EnumSet<eErrorLocationVal> errLocs = EnumSet.noneOf(eErrorLocationVal.class);
+    private int seq;
 
     public enum eErrorLocationVal
     {
@@ -113,5 +114,15 @@ public class RecordAndDoc
     void addErrLoc(eErrorLocationVal solrError)
     {
         errLocs.add(solrError);
+    }
+
+    public int getSeq()
+    {
+        return seq;
+    }
+
+    public void setSeq(int seq)
+    {
+        this.seq = seq;
     }
 }

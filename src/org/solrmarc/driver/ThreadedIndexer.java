@@ -1,9 +1,13 @@
 package org.solrmarc.driver;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -32,6 +36,7 @@ public class ThreadedIndexer extends Indexer
     private final static Logger logger = Logger.getLogger(ThreadedIndexer.class);
     private final BlockingQueue<RecordAndCnt> readQ;
     private final BlockingQueue<RecordAndDoc> docQ;
+    private final ConcurrentHashMap<String, CompletableFuture<Void>> inFlightById;
     private final int numThreadIndexers;
     private final int numSolrjWorkers;
     MarcReaderThread readerThread = null;
@@ -50,6 +55,7 @@ public class ThreadedIndexer extends Indexer
         super(indexers, solrProxy);
         readQ = new ArrayBlockingQueue<RecordAndCnt>(buffersize);
         docQ = new ArrayBlockingQueue<RecordAndDoc>(buffersize * 3);
+        inFlightById = new ConcurrentHashMap<String, CompletableFuture<Void>>();
         cnts = new AtomicInteger[]{ new AtomicInteger(0), new AtomicInteger(0), new AtomicInteger(0)};
         int num = 1;
         try {
@@ -92,6 +98,7 @@ public class ThreadedIndexer extends Indexer
         super(toClone);
         readQ = toClone.readQ;
         docQ = toClone.docQ;
+        inFlightById = toClone.inFlightById;
         cnts = toClone.cnts;
         chunksize = toClone.chunksize;
         numThreadIndexers = toClone.numThreadIndexers;
@@ -185,42 +192,7 @@ public class ThreadedIndexer extends Indexer
                 }
                 if (docQ.drainTo(chunk, curChunkSize) > 0)
                 {
-                    RecordAndDoc firstDoc = chunk.get(0);
-                    String threadName = null;
-                    try {
-                        String firstID = firstDoc.getRec().getControlNumber();
-                        String lastID = chunk.get(chunk.size()-1).getRec().getControlNumber();
-                        threadName = "SolrUpdate-"+firstID+"-"+lastID;
-                    }
-                    catch (Exception e)
-                    {
-                        threadName = "Anonymous";
-                    }
-                    final BlockingQueue<RecordAndDoc> errQVal = (this.isSet(eErrorHandleVal.RETURN_ERROR_RECORDS)) ? this.errQ : null;
-                    Runnable runnableChunk = new ChunkIndexerWorker(threadName, chunk, errQVal, this);
-                    logger.debug("Starting IndexerThread: "+ threadName);
-                    logger.debug("   approx number in solrj executor service: "+ solrExecutor.getQueue().size());
-                    while (runnableChunk != null) 
-                    {
-                        try {
-                            solrExecutor.execute(runnableChunk);
-                            runnableChunk = null;
-                        }
-                        catch (RejectedExecutionException  rje)
-                        {
-                            try
-                            {
-                                logger.debug("Solrj thread pool full, blocking");
-                                solrExecutor.getQueue().put(runnableChunk);
-                                logger.debug("Solrj thread pool no longer full, un-blocking");
-                                runnableChunk = null;
-                            }
-                            catch (InterruptedException e)
-                            {
-                                logger.debug("Solrj thread pool interrupted, re-trying");
-                            }
-                        }
-                    }
+                    dispatchChunk(chunk);
                 }
             }
             else if (shuttingDown && docQ.size() == 0)
@@ -277,6 +249,92 @@ public class ThreadedIndexer extends Indexer
         logger.info("Done writing records to solr");
 
         return(getCounts());
+    }
+
+    // method visibility omitted to default to package-private for testing purposes
+    void dispatchChunk(List<RecordAndDoc> chunk)
+    {
+        // 1. Drop records superseded by a newer add or delete
+        List<RecordAndDoc> filteredChunk = new ArrayList<>(chunk.size());
+        List<String> chunkIds = new ArrayList<>(chunk.size());
+        Set<CompletableFuture<Void>> dependencies = new HashSet<>();
+
+        for (RecordAndDoc recDoc : chunk)
+        {
+            String docId = extractDocId(recDoc);
+            if (!isLatestAdd(docId, recDoc.getSeq()))
+            {
+                logger.debug("Skipping stale record " + docId + " (seq " + recDoc.getSeq() + ")");
+                continue;
+            }
+            filteredChunk.add(recDoc);
+            if (docId != null)
+            {
+                chunkIds.add(docId);
+                CompletableFuture<Void> prev = inFlightById.get(docId);
+                if (prev != null)
+                {
+                    dependencies.add(prev);
+                }
+            }
+        }
+
+        if (filteredChunk.isEmpty())
+        {
+            return;
+        }
+
+        // 2. Wait for any in-flight chunks touching the same ID(s) to finish
+        for (CompletableFuture<Void> dep : dependencies)
+        {
+            dep.join();
+        }
+
+        // 3. Register this chunk as in-flight for its IDs before submitting
+        CompletableFuture<Void> chunkFuture = new CompletableFuture<>();
+        for (String docId : chunkIds)
+        {
+            inFlightById.put(docId, chunkFuture);
+        }
+
+        String threadName;
+        try
+        {
+            String firstID = filteredChunk.get(0).getRec().getControlNumber();
+            String lastID = filteredChunk.get(filteredChunk.size() - 1).getRec().getControlNumber();
+            threadName = "SolrUpdate-" + firstID + "-" + lastID;
+        }
+        catch (Exception e)
+        {
+            threadName = "Anonymous";
+        }
+
+        final BlockingQueue<RecordAndDoc> errQVal = (this.isSet(eErrorHandleVal.RETURN_ERROR_RECORDS)) ? this.errQ : null;
+        Runnable runnableChunk = new ChunkIndexerWorker(threadName, filteredChunk, errQVal, this, chunkIds, inFlightById, chunkFuture);
+        logger.debug("Starting IndexerThread: " + threadName);
+        logger.debug("   approx number in solrj executor service: " + solrExecutor.getQueue().size());
+        while (runnableChunk != null)
+        {
+            try
+            {
+                solrExecutor.execute(runnableChunk);
+                runnableChunk = null;
+            }
+            catch (RejectedExecutionException rje)
+            {
+                try
+                {
+                    logger.debug("Solrj thread pool full, blocking");
+                    solrExecutor.getQueue().put(runnableChunk);
+                    logger.debug("Solrj thread pool no longer full, un-blocking");
+                    runnableChunk = null;
+                }
+                catch (InterruptedException e)
+                {
+                    logger.debug("Solrj thread pool interrupted, re-trying");
+                }
+            }
+        }
     }
 
     @Override

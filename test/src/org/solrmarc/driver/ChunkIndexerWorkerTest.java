@@ -5,19 +5,28 @@ import static org.junit.Assert.*;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import org.apache.solr.client.solrj.SolrQuery;
 import org.apache.solr.client.solrj.response.QueryResponse;
+import org.apache.solr.client.solrj.SolrQuery;
 import org.apache.solr.common.SolrInputDocument;
 import org.junit.Test;
 import org.marc4j.marc.MarcFactory;
 import org.marc4j.marc.Record;
+import org.mockito.Mockito;
 import org.solrmarc.index.indexer.AbstractValueIndexer;
 import org.solrmarc.solr.SolrProxy;
 import org.solrmarc.solr.SolrRuntimeException;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.anyCollection;
+
 
 /**
  * Tests that when a chunk of documents is rejected by Solr, ChunkIndexerWorker's
@@ -63,6 +72,20 @@ public class ChunkIndexerWorkerTest
         @Override public void delete(String id) { }
         @Override public void commit(boolean optimize) { }
         @Override public QueryResponse query(SolrQuery params) { return null; }
+    }
+
+    private RecordAndDoc makeRecordAndDoc(String id, int seq)
+    {
+        MarcFactory marcFactory = MarcFactory.newInstance();
+        Record rec = marcFactory.newRecord();
+        rec.addVariableField(marcFactory.newControlField("001", id));
+        SolrInputDocument doc = new SolrInputDocument();
+        doc.addField("id", id);
+
+        RecordAndDoc recDoc = new RecordAndDoc(rec);
+        recDoc.setDoc(doc);
+        recDoc.setSeq(seq);
+        return recDoc;
     }
 
     private static List<RecordAndDoc> chunk(int size)
@@ -126,5 +149,76 @@ public class ChunkIndexerWorkerTest
     public void smallChunkIsRetriedOneByOne()
     {
         assertOnlyBadRecordIsLost(15, "rec14");
+    }
+
+    @Test
+    public void testCompletesFutureAndCleansUpInFlightOnSuccess()
+    {
+        SolrProxy proxy = Mockito.mock(SolrProxy.class);
+        Mockito.when(proxy.addDocs(anyCollection())).thenReturn(1);
+        Indexer indexer = new Indexer(Collections.emptyList(), proxy);
+
+        RecordAndDoc recDoc = makeRecordAndDoc("rec1", 1);
+        List<String> chunkIds = Collections.singletonList("rec1");
+        ConcurrentHashMap<String, CompletableFuture<Void>> inFlightById = new ConcurrentHashMap<>();
+        CompletableFuture<Void> chunkFuture = new CompletableFuture<>();
+        inFlightById.put("rec1", chunkFuture);
+
+        ChunkIndexerWorker worker = new ChunkIndexerWorker(
+            "TestChunk-Success", Collections.singletonList(recDoc), null, indexer,
+            chunkIds, inFlightById, chunkFuture
+        );
+        worker.run();
+
+        assertTrue(chunkFuture.isDone());
+        assertFalse(inFlightById.containsKey("rec1"));
+    }
+
+    @Test
+    public void testCompletesFutureAndCleansUpInFlightOnSolrError()
+    {
+        SolrProxy proxy = Mockito.mock(SolrProxy.class);
+        Mockito.when(proxy.addDocs(anyCollection())).thenThrow(new SolrRuntimeException("Simulated Solr failure"));
+        Indexer indexer = new Indexer(Collections.emptyList(), proxy);
+
+        RecordAndDoc recDoc = makeRecordAndDoc("rec1", 1);
+        List<String> chunkIds = Collections.singletonList("rec1");
+        ConcurrentHashMap<String, CompletableFuture<Void>> inFlightById = new ConcurrentHashMap<>();
+        CompletableFuture<Void> chunkFuture = new CompletableFuture<>();
+        inFlightById.put("rec1", chunkFuture);
+
+        ChunkIndexerWorker worker = new ChunkIndexerWorker(
+            "TestChunk-Error", Collections.singletonList(recDoc), null, indexer,
+            chunkIds, inFlightById, chunkFuture
+        );
+        worker.run();
+
+        assertTrue(chunkFuture.isDone());
+        assertFalse(inFlightById.containsKey("rec1"));
+    }
+
+    @Test
+    public void testCleanupDoesNotRemoveNewerFutureForSameId()
+    {
+        SolrProxy proxy = Mockito.mock(SolrProxy.class);
+        Mockito.when(proxy.addDocs(anyCollection())).thenReturn(1);
+        Indexer indexer = new Indexer(Collections.emptyList(), proxy);
+
+        RecordAndDoc recDoc = makeRecordAndDoc("rec1", 1);
+        List<String> chunkIds = Collections.singletonList("rec1");
+        ConcurrentHashMap<String, CompletableFuture<Void>> inFlightById = new ConcurrentHashMap<>();
+        CompletableFuture<Void> oldFuture = new CompletableFuture<>();
+        CompletableFuture<Void> newerFuture = new CompletableFuture<>();
+        // Simulate map already holding a newer chunk's future for rec1
+        inFlightById.put("rec1", newerFuture);
+
+        ChunkIndexerWorker worker = new ChunkIndexerWorker(
+            "TestChunk-NewerFuture", Collections.singletonList(recDoc), null, indexer,
+            chunkIds, inFlightById, oldFuture
+        );
+        worker.run();
+
+        assertTrue(oldFuture.isDone());
+        assertSame(newerFuture, inFlightById.get("rec1"));
     }
 }

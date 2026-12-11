@@ -316,6 +316,7 @@ public class Indexer
             }
         }
         incrementCnt(1);
+        recDoc.setSeq(count);
         recordAction(extractDocId(recDoc), count, false);
         return(recDoc);
     }
@@ -329,6 +330,13 @@ public class Indexer
     protected String extractDocId(RecordAndDoc recDoc) {
         Object docIdObj = (recDoc.doc != null) ? recDoc.doc.getFieldValue("id") : null;
         return (docIdObj != null) ? docIdObj.toString() : recDoc.rec.getControlNumber();
+    }
+
+    protected boolean isLatestAdd(String docId, int seq)
+    {
+        if (docId == null) return true;
+        RecordAction latest = lastActionById.get(docId);
+        return latest != null && !latest.isDelete && latest.seq == seq;
     }
 
     protected SolrInputDocument combineDocWithErrors(SolrInputDocument[] documentParts, boolean includeErrors)

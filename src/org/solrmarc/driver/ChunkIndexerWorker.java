@@ -5,6 +5,8 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.log4j.Logger;
 import org.apache.solr.common.SolrInputDocument;
@@ -38,6 +40,9 @@ public class ChunkIndexerWorker implements Runnable
     final Collection<RecordAndDoc> recordAndDocs;
     final Indexer indexer;
     final BlockingQueue<RecordAndDoc> errQ;
+    final List<String> chunkIds;
+    final ConcurrentHashMap<String, CompletableFuture<Void>> inFlightById;
+    final CompletableFuture<Void> chunkFuture;
     String firstDocId = null;
     String lastDocId = null;
     boolean trackProgress = false;
@@ -45,12 +50,24 @@ public class ChunkIndexerWorker implements Runnable
     public ChunkIndexerWorker(String threadName, Collection<RecordAndDoc> recordAndDocs,
             BlockingQueue<RecordAndDoc> errQ, Indexer indexer)
     {
+        this(threadName, recordAndDocs, errQ, indexer, null, null, null);
+    }
+
+    public ChunkIndexerWorker(String threadName, Collection<RecordAndDoc> recordAndDocs,
+            BlockingQueue<RecordAndDoc> errQ, Indexer indexer,
+            List<String> chunkIds,
+            ConcurrentHashMap<String, CompletableFuture<Void>> inFlightById,
+            CompletableFuture<Void> chunkFuture)
+    {
         this.threadName = threadName;
         this.recordAndDocs = recordAndDocs;
         setFirstAndLastID(recordAndDocs);
         this.errQ = errQ;
         this.indexer = indexer;
         this.trackProgress = Boolean.parseBoolean(System.getProperty("solrmarc.track.solr.progress", "false"));
+        this.chunkIds = chunkIds;
+        this.inFlightById = inFlightById;
+        this.chunkFuture = chunkFuture;
     }
 
     private void setFirstAndLastID(final Collection<RecordAndDoc> recordAndDocs)
@@ -73,6 +90,33 @@ public class ChunkIndexerWorker implements Runnable
 
     @Override
     public void run()
+    {
+        try
+        {
+            processChunk();
+        }
+        finally
+        {
+            completeChunkFuture();
+        }
+    }
+
+    private void completeChunkFuture()
+    {
+        if (chunkFuture != null)
+        {
+            if (inFlightById != null && chunkIds != null)
+            {
+                for (String docId : chunkIds)
+                {
+                    inFlightById.remove(docId, chunkFuture);
+                }
+            }
+            chunkFuture.complete(null);
+        }
+    }
+
+    private void processChunk()
     {
         Thread.currentThread().setName(threadName);
         int inChunk = recordAndDocs.size();
